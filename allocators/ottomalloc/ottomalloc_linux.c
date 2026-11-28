@@ -57,34 +57,110 @@ inline static void _MALLOC_LOCK (void) {
 inline static void _MALLOC_UNLOCK (void) {
   pthread_mutex_unlock (&_malloclock);
 }
+
+/*
+ * SECURITY FIX (#10): hold the malloc lock across fork() so the child
+ * doesn't inherit it locked by a thread that no longer exists (deadlock).
+ * Registered from a constructor, outside the malloc lock, so that any
+ * allocation pthread_atfork() does itself can't recurse into us while
+ * the lock is held.
+ */
+static void malloc_atfork_prepare (void) { pthread_mutex_lock (&_malloclock); }
+static void malloc_atfork_parent (void) { pthread_mutex_unlock (&_malloclock); }
+static void malloc_atfork_child (void) { pthread_mutex_unlock (&_malloclock); }
+
+__attribute__((constructor))
+static void malloc_register_atfork (void) {
+  pthread_atfork (malloc_atfork_prepare, malloc_atfork_parent,
+      malloc_atfork_child);
+}
 #else
 #define _MALLOC_LOCK()
 #define _MALLOC_UNLOCK()
 #endif
 
 
+/*
+ * SECURITY FIX (#6): the loop counters used to be `int`, which overflows
+ * (undefined behaviour) for sizes over INT_MAX.  Use size_t.
+ */
 static void * local_memcpy (void * dest, const void * src, size_t n)
 {
-  int i;
+  size_t i;
   for (i = 0; i < n; i++) {
-    ((char *) dest)[i] = ((char *) src)[i];
+    ((char *) dest)[i] = ((const char *) src)[i];
   }
   return dest;
 }
 
 static void * local_memset (void * dest, int val, size_t n)
 {
-  int i;
+  size_t i;
   for (i = 0; i < n; i++) {
-    ((char *) dest)[i] = val;
+    ((char *) dest)[i] = (char) val;
   }
   return dest;
 }
 
+/*
+ * SECURITY FIX (#4): never honour MALLOC_OPTIONS in setuid/setgid programs.
+ */
+#if defined(__linux__)
+#include <sys/auxv.h>
+static int
+malloc_issetugid(void)
+{
+	return getauxval(AT_SECURE) != 0;
+}
+#else
+static int
+malloc_issetugid(void)
+{
+	return issetugid();
+}
+#endif
 
+/*
+ * SECURITY FIX (#3): program name for error messages.  The old code used
+ * readlink() into an uninitialised buffer without NUL-terminating it, which
+ * leaked stack contents (including pointers) to stderr.
+ */
+static const char *
+malloc_progname(char *buf, size_t len)
+{
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
+    defined(__APPLE__)
+	(void)buf; (void)len;
+	return getprogname();
+#else
+	ssize_t n = readlink("/proc/self/exe", buf, len - 1);
+	buf[n > 0 ? n : 0] = '\0';
+	return buf;
+#endif
+}
+
+
+
+/*
+ * arc4random(3) comes from the platform's libc: FreeBSD, OpenBSD, NetBSD,
+ * macOS, Cygwin (newlib) and glibc >= 2.36 all provide it.  No bundled copy.
+ */
+#if defined(__GLIBC__) && !defined(__UCLIBC__) && \
+    (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 36))
+#error "ottomalloc needs arc4random(3) from libc (glibc >= 2.36)"
+#endif
 
 #ifndef MADV_FREE
+#ifdef MADV_DONTNEED
 #define MADV_FREE MADV_DONTNEED
+#else
+/* e.g. Cygwin: no usable madvise hint; the 'H' option becomes a no-op */
+#define MADV_FREE 0
+#define madvise(a, l, f) ((void)(a), (void)(l), (void)(f), 0)
+#endif
+#endif
+#ifndef MADV_NORMAL
+#define MADV_NORMAL 0
 #endif
 
 #ifdef MALLOC_STATS
@@ -322,11 +398,10 @@ malloc_dump1(int fd, struct dir_info *d)
 {
 	char buf[64];
 	size_t i, realsize;
-	char progname[255];
-	readlink ("/proc/self/exe", progname, 255);
+	char pnbuf[256];
 
- 	// WAS: snprintf(buf, sizeof(buf), "Malloc dir of %s at %p\n", _getprogname(), d);
-	snprintf(buf, sizeof(buf), "Malloc dir of %s at %p\n", progname, d);
+	snprintf(buf, sizeof(buf), "Malloc dir of %s at %p\n",
+	    malloc_progname(pnbuf, sizeof(pnbuf)), d);
 	write(fd, buf, strlen(buf));
 	if (d == NULL)
 		return;
@@ -403,16 +478,15 @@ wrterror(char *p)
 {
 	char		*q = " error: ";
 	struct iovec	iov[5];
+	char		pnbuf[256];
+	const char	*progname = malloc_progname(pnbuf, sizeof(pnbuf));
+	/* SECURITY FIX (#2): malloc_func may still be NULL */
+	char		*func = malloc_func != NULL ? malloc_func : "";
 
-	char progname[255];
-	readlink ("/proc/self/exe", progname, 255);
-
-	//	iov[0].iov_base = _getprogname();
-	//	iov[0].iov_len = strlen(_getprogname());
-	iov[0].iov_base = progname;
+	iov[0].iov_base = (char *)progname;
 	iov[0].iov_len = strlen(progname);
-	iov[1].iov_base = malloc_func;
-	iov[1].iov_len = strlen(malloc_func);
+	iov[1].iov_base = func;
+	iov[1].iov_len = strlen(func);
 	iov[2].iov_base = q;
 	iov[2].iov_len = strlen(q);
 	iov[3].iov_base = p;
@@ -429,6 +503,26 @@ wrterror(char *p)
 	if (mopts.malloc_abort)
 		abort();
 }
+
+/*
+ * SECURITY FIX (#7): metadata-integrity failures (canary mismatches etc.)
+ * always abort, even with the 'a' option.  Continuing to use corrupted
+ * allocator metadata turns a detected attack into a successful one.
+ */
+static void
+wrtfatal(char *p)
+{
+	wrterror(p);
+	abort();
+}
+
+#define CHECK_DIR(d)							\
+	do {								\
+		if (mopts.malloc_canary !=				\
+		    ((d)->canary1 ^ (u_int32_t)(uintptr_t)(d)) ||	\
+		    (d)->canary1 != ~(d)->canary2)			\
+			wrtfatal("internal struct corrupt");		\
+	} while (0)
 
 static void
 rbytes_init(void)
@@ -478,7 +572,9 @@ unmap(struct dir_info *d, void *p, size_t sz)
 	rsz = mopts.malloc_cache - d->free_regions_size;
 	if (psz > rsz)
 		tounmap = psz - rsz;
-	offset = getrnibble();
+	/* SECURITY FIX (#13, upstream rev 1.143): one nibble only spans
+	 * slots 0-15 of the (default 64, max 256) slot cache; use two. */
+	offset = getrnibble() | (getrnibble() << 4);
 	for (i = 0; tounmap > 0 && i < mopts.malloc_cache; i++) {
 		r = &d->free_regions[(i + offset) & (mopts.malloc_cache - 1)];
 		if (r->p != NULL) {
@@ -498,7 +594,8 @@ unmap(struct dir_info *d, void *p, size_t sz)
 	if (tounmap > 0)
 		wrterror("malloc cache underflow");
 	for (i = 0; i < mopts.malloc_cache; i++) {
-		r = &d->free_regions[i];
+		/* #13: insert at a random slot too, not always the first free one */
+		r = &d->free_regions[(i + offset) & (mopts.malloc_cache - 1)];
 		if (r->p == NULL) {
 			if (mopts.malloc_hint)
 				madvise(p, sz, MADV_FREE);
@@ -545,9 +642,7 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 	u_int i, offset;
 	void *p;
 
-	if (mopts.malloc_canary != (d->canary1 ^ (u_int32_t)(uintptr_t)d) ||
-	    d->canary1 != ~d->canary2)
-		wrterror("internal struct corrupt");
+	CHECK_DIR(d);
 	if (sz != PAGEROUND(sz)) {
 		wrterror("map round");
 		return NULL;
@@ -559,7 +654,9 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 		/* zero fill not needed */
 		return p;
 	}
-	offset = getrnibble();
+	/* SECURITY FIX (#13, upstream rev 1.143): one nibble only spans
+	 * slots 0-15 of the (default 64, max 256) slot cache; use two. */
+	offset = getrnibble() | (getrnibble() << 4);
 	for (i = 0; i < mopts.malloc_cache; i++) {
 		r = &d->free_regions[(i + offset) & (mopts.malloc_cache - 1)];
 		if (r->p != NULL) {
@@ -636,11 +733,11 @@ omalloc_init(struct dir_info **dp)
 			p = b;
 			break;
 		case 1:
-			// Assume we're not running under root progs...
-			//if (issetugid() == 0)
+			/* SECURITY FIX (#4): ignore environment if set[ug]id */
+			if (malloc_issetugid() == 0)
 				p = getenv("MALLOC_OPTIONS");
-			//else
-		//		continue;
+			else
+				continue;
 			break;
 		case 2:
 			p = malloc_options;
@@ -763,9 +860,13 @@ omalloc_init(struct dir_info **dp)
 	 */
 	if ((p = MMAP(DIR_INFO_RSZ + (MALLOC_PAGESIZE * 2))) == MAP_FAILED)
 		return -1;
-	mprotect(p, MALLOC_PAGESIZE, PROT_NONE);
-	mprotect(p + MALLOC_PAGESIZE + DIR_INFO_RSZ,
-	    MALLOC_PAGESIZE, PROT_NONE);
+	/* SECURITY FIX (#8): don't run without the dir_info guard pages */
+	if (mprotect(p, MALLOC_PAGESIZE, PROT_NONE) ||
+	    mprotect(p + MALLOC_PAGESIZE + DIR_INFO_RSZ,
+	    MALLOC_PAGESIZE, PROT_NONE)) {
+		munmap(p, DIR_INFO_RSZ + (MALLOC_PAGESIZE * 2));
+		return -1;
+	}
 	d_avail = (DIR_INFO_RSZ - sizeof(*d)) >> MALLOC_MINSHIFT;
 	d = (struct dir_info *)(p + MALLOC_PAGESIZE +
 	    (arc4random_uniform(d_avail) << MALLOC_MINSHIFT));
@@ -792,8 +893,9 @@ omalloc_init(struct dir_info **dp)
 	 * Options have been set and will never be reset.
 	 * Prevent further tampering with them.
 	 */
-	if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0)
-		mprotect(&malloc_readonly, sizeof(malloc_readonly), PROT_READ);
+	if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) != 0 ||
+	    mprotect(&malloc_readonly, sizeof(malloc_readonly), PROT_READ))
+		wrterror("cannot write-protect malloc options");
 
 	return 0;
 }
@@ -902,9 +1004,7 @@ find(struct dir_info *d, void *p)
 	size_t mask = d->regions_total - 1;
 	void *q, *r;
 
-	if (mopts.malloc_canary != (d->canary1 ^ (u_int32_t)(uintptr_t)d) ||
-	    d->canary1 != ~d->canary2)
-		wrterror("internal struct corrupt");
+	CHECK_DIR(d);
 	p = MASK_POINTER(p);
 	index = hash(p) & mask;
 	r = d->r[index].p;
@@ -916,7 +1016,12 @@ find(struct dir_info *d, void *p)
 		q = MASK_POINTER(r);
 		STATS_INC(d->find_collisions);
 	}
-	return q == p ? &d->r[index] : NULL;
+	/*
+	 * SECURITY FIX (#12, upstream OpenBSD rev 1.141): a pointer in page 0
+	 * masks to NULL and used to "match" an empty slot, so free((void*)1)
+	 * was accepted and later dereferenced a NULL chunk_info.
+	 */
+	return (q == p && r != NULL) ? &d->r[index] : NULL;
 }
 
 static void
@@ -1007,13 +1112,23 @@ omalloc_make_chunks(struct dir_info *d, int bits)
 	for (; i < k; i++)
 		bp->bits[i / MALLOC_BITS] |= 1UL << (i % MALLOC_BITS);
 
+	if ((uintptr_t)pp & (bits + 1))
+		wrtfatal("pp & bits");
+
+	/*
+	 * SECURITY FIX (#8): insert() can fail (region table growth needs
+	 * mmap).  Previously the result was ignored, leaving a chunk page
+	 * that free() could never find.  Undo and fail the allocation.
+	 */
+	if (insert(d, (void *)((uintptr_t)pp | (bits + 1)), (uintptr_t)bp)) {
+		if (bits == 0)
+			mprotect(pp, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE);
+		unmap(d, pp, MALLOC_PAGESIZE);
+		LIST_INSERT_HEAD(&d->chunk_info_list, bp, entries);
+		return NULL;
+	}
+
 	LIST_INSERT_HEAD(&d->chunk_dir[bits], bp, entries);
-
-	bits++;
-	if ((uintptr_t)pp & bits)
-		wrterror("pp & bits");
-
-	insert(d, (void *)((uintptr_t)pp | bits), (uintptr_t)bp);
 	return bp;
 }
 
@@ -1029,9 +1144,7 @@ malloc_bytes(struct dir_info *d, size_t size)
 	u_long		u, *lp;
 	struct chunk_info *bp;
 
-	if (mopts.malloc_canary != (d->canary1 ^ (u_int32_t)(uintptr_t)d) ||
-	    d->canary1 != ~d->canary2)
-		wrterror("internal struct corrupt");
+	CHECK_DIR(d);
 	/* Don't bother with anything less than this */
 	/* unless we have a malloc(0) requests */
 	if (size != 0 && size < MALLOC_MINSIZE)
@@ -1056,7 +1169,7 @@ malloc_bytes(struct dir_info *d, size_t size)
 		bp = LIST_FIRST(&d->chunk_dir[j]);
 
 	if (bp->canary != d->canary1)
-		wrterror("chunk info corrupted");
+		wrtfatal("chunk info corrupted");
 	/* Find first word of bitmap which isn't empty */
 	for (lp = bp->bits; !*lp; lp++)
 		/* EMPTY */;
@@ -1080,7 +1193,7 @@ malloc_bytes(struct dir_info *d, size_t size)
 			k = 0;
 		}
 		if (lp - bp->bits > (bp->total - 1) / MALLOC_BITS) {
-			wrterror("chunk overflow");
+			wrtfatal("chunk overflow");
 			errno = EFAULT;
 			return (NULL);
 		}
@@ -1116,7 +1229,7 @@ free_bytes(struct dir_info *d, struct region_info *r, void *ptr)
 
 	info = (struct chunk_info *)r->size;
 	if (info->canary != d->canary1)
-		wrterror("chunk info corrupted");
+		wrtfatal("chunk info corrupted");
 
 	/* Find the chunk number on the page */
 	i = ((uintptr_t)ptr & MALLOC_PAGEMASK) >> info->shift;
@@ -1281,6 +1394,67 @@ otto_malloc(size_t size)
 	return r;
 }
 
+/*
+ * SECURITY FIX (#1, #2, #5): validate a pointer to a sub-page chunk before
+ * anything is done with it.  Returns 0 if p is the start of a chunk that is
+ * currently allocated, otherwise reports the error and returns -1.
+ */
+static int
+validate_chunk(struct dir_info *d, struct region_info *r, void *p)
+{
+	struct chunk_info *info = (struct chunk_info *)r->size;
+	long i;
+
+	if (info->canary != d->canary1)
+		wrtfatal("chunk info corrupted");
+	if ((uintptr_t)p & ((1UL << info->shift) - 1)) {
+		wrterror("modified chunk-pointer");
+		return -1;
+	}
+	i = ((uintptr_t)p & MALLOC_PAGEMASK) >> info->shift;
+	if (i >= info->total) {
+		wrterror("modified chunk-pointer");
+		return -1;
+	}
+	if (info->bits[i / MALLOC_BITS] & (1UL << (i % MALLOC_BITS))) {
+		wrterror("chunk is already free");
+		return -1;
+	}
+	return 0;
+}
+
+/* Is p already waiting in the delayed-free list? */
+static int
+in_delayed_chunks(struct dir_info *d, void *p)
+{
+	int i;
+
+	for (i = 0; i <= MALLOC_DELAYED_CHUNKS; i++)
+		if (d->delayed_chunks[i] == p)
+			return 1;
+	return 0;
+}
+
+/*
+ * SECURITY FIX (#9): validate a pointer to a page-sized-or-larger region.
+ * Allocations smaller than a page may have been shifted towards the end of
+ * the page (malloc_move); only the exact shifted address, or the page start
+ * (after an in-place realloc), is accepted.  sz is the stored size, which
+ * includes the guard.
+ */
+static int
+validate_large(struct region_info *r, void *p, size_t sz)
+{
+	if (p == r->p)
+		return 0;
+	if (sz - mopts.malloc_guard < MALLOC_PAGESIZE - MALLOC_LEEWAY &&
+	    p == (char *)r->p + ((MALLOC_PAGESIZE - MALLOC_LEEWAY -
+	    (sz - mopts.malloc_guard)) & ~(MALLOC_MINSIZE-1)))
+		return 0;
+	wrterror("bogus pointer");
+	return -1;
+}
+
 static void
 ofree(void *p)
 {
@@ -1294,22 +1468,9 @@ ofree(void *p)
 	}
 	REALSIZE(sz, r);
 	if (sz > MALLOC_MAXCHUNK) {
-		if (sz - mopts.malloc_guard >= MALLOC_PAGESIZE -
-		    MALLOC_LEEWAY) {
-			if (r->p != p) {
-				wrterror("bogus pointer");
-				return;
-			}
-		} else {
-#if notyetbecause_of_realloc
-			/* shifted towards the end */
-			if (p != ((char *)r->p) + ((MALLOC_PAGESIZE -
-			    MALLOC_MINSIZE - sz - mopts.malloc_guard) &
-			    ~(MALLOC_MINSIZE-1))) {
-			}
-#endif
-			p = r->p;
-		}
+		if (validate_large(r, p, sz))
+			return;
+		p = r->p;
 		if (mopts.malloc_guard) {
 			if (sz < mopts.malloc_guard)
 				wrterror("guard size");
@@ -1330,6 +1491,13 @@ ofree(void *p)
 		void *tmp;
 		int i;
 
+		/* Validate BEFORE junk-filling or delaying (#1, #5) */
+		if (validate_chunk(g_pool, r, p))
+			return;
+		if (in_delayed_chunks(g_pool, p)) {
+			wrterror("double free");
+			return;
+		}
 		if (mopts.malloc_junk && sz > 0)
 			local_memset(p, SOME_FREEJUNK, sz);
 		if (!mopts.malloc_freeprot) {
@@ -1397,6 +1565,22 @@ orealloc(void *p, size_t newsz)
 	}
 
 	REALSIZE(oldsz, r);
+	/*
+	 * SECURITY FIX (#1, #5, #9): realloc of an interior, misaligned or
+	 * already-freed pointer used to copy oldsz bytes from it (reading
+	 * past the allocation) before free() noticed anything.
+	 */
+	if (oldsz > MALLOC_MAXCHUNK) {
+		if (validate_large(r, p, oldsz))
+			return NULL;
+	} else {
+		if (validate_chunk(g_pool, r, p))
+			return NULL;
+		if (in_delayed_chunks(g_pool, p)) {
+			wrterror("realloc of freed pointer");
+			return NULL;
+		}
+	}
 	goldsz = oldsz;
 	if (oldsz > MALLOC_MAXCHUNK) {
 		if (oldsz < mopts.malloc_guard)
@@ -1539,34 +1723,71 @@ otto_calloc(size_t nmemb, size_t size)
 	return r;
 }
 
+/*
+ * SECURITY FIX (#2): the old version
+ *   - returned ~2^64 for malloc(0) pointers (base = p & ~(0-1) = 0),
+ *   - dereferenced g_pool without checking it was initialised,
+ *   - took no lock, racing with omalloc_grow() unmapping the region table,
+ *   - counted the guard page as usable (the assert vanished under NDEBUG),
+ *   - happily reported sizes for freed or interior pointers.
+ * Now it only answers for valid, live allocations and returns 0 otherwise.
+ */
 size_t
-otto_malloc_usable_size(void * p) {
-  struct region_info *r;
-  size_t oldsz;
-  void *q;
-  
-  if (p == NULL)
-    return 0;
-  
-  r = find(g_pool, p);
-  if (r == NULL) {
-    wrterror("bogus pointer (double free?)");
-    return 0;
-  }
-  
-  REALSIZE(oldsz, r);
-  if (oldsz > MALLOC_MAXCHUNK) {
-    assert(!mopts.malloc_guard);
-    if (oldsz < mopts.malloc_guard)
-      wrterror("guard size");
-    //oldsz -= mopts.malloc_guard;
-  }
-  
-  if (oldsz > MALLOC_MAXCHUNK) {
-    size_t roldsz = PAGEROUND(oldsz);
-    return (r->p + roldsz) - p;
-  } else {
-    uintptr_t base = (uintptr_t)p & ~(oldsz-1);
-    return (base + oldsz) - (uintptr_t)p;
-  }
+otto_malloc_usable_size(void *p)
+{
+	struct region_info *r;
+	size_t sz, ret = 0;
+	int saved_errno = errno;
+
+	if (p == NULL)
+		return 0;
+
+	_MALLOC_LOCK();
+	malloc_func = " in malloc_usable_size():";
+	if (g_pool == NULL) {
+		_MALLOC_UNLOCK();
+		return 0;
+	}
+	if (malloc_active++) {
+		malloc_recurse();
+		return 0;
+	}
+
+	r = find(g_pool, p);
+	if (r == NULL) {
+		wrterror("bogus pointer");
+		goto out;
+	}
+	REALSIZE(sz, r);
+	if (sz > MALLOC_MAXCHUNK) {
+		if (sz < mopts.malloc_guard) {
+			wrterror("guard size");
+			goto out;
+		}
+		if (validate_large(r, p, sz))
+			goto out;
+		/* everything from p to the start of the guard page */
+		ret = ((char *)r->p + PAGEROUND(sz) - mopts.malloc_guard) -
+		    (char *)p;
+	} else {
+		if (validate_chunk(g_pool, r, p))
+			goto out;
+		if (in_delayed_chunks(g_pool, p)) {
+			wrterror("pointer already freed");
+			goto out;
+		}
+		ret = sz;		/* 0 for malloc(0) */
+	}
+out:
+	malloc_active--;
+	_MALLOC_UNLOCK();
+	errno = saved_errno;
+	return ret;
+}
+
+/* SECURITY FIX (#11): ottomallocheap.h declares otto_getsize(). */
+size_t
+otto_getsize(void *p)
+{
+	return otto_malloc_usable_size(p);
 }
