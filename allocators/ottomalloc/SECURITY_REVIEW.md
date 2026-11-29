@@ -1,5 +1,11 @@
 # ottomalloc Security Review
 
+> **Historical.** This review covers the 2010-based port, which has since been replaced by current OpenBSD `malloc.c` (rev 1.303). That code and these fixes are in git under the tag `ottomalloc-2010-fixed`. In the current port:
+> - Upstream handles #3, #4, #5, #7, #8, #9, #12 and #13 itself.
+> - #6 no longer applies.
+> - #2, #10 and #11 are handled in `ottomalloc.c` (`otto_malloc_usable_size`, `pthread_atfork`, `otto_getsize`).
+> - **#1 is only partly covered upstream.** With default options, a double free is caught when the pointer leaves the delayed-free list. It is missed if the chunk was handed out again in between. Option `F` catches it immediately.
+
 **Scope:** `ottomalloc_linux.c` (a port of OpenBSD `malloc.c` rev. 1.124, January 2010), `ottomallocheap.h`, `libottomalloc.cpp`, `Makefile`
 **Target platform:** FreeBSD 15.1 / amd64 (`arc4random` comes from libc and is out of scope)
 **Date:** 2026-11-28

@@ -1,23 +1,16 @@
 # ottomalloc tests
 
-These are small C programs that link directly against `ottomalloc_linux.o` and call the `otto_*` API.
+Run everything with `make test` from `allocators/ottomalloc`.
 
-Build one:
+| Program | What it covers |
+|---------|----------------|
+| `ottotest.c` | The main suite: the whole `otto_*` API, error detection (double free, bad pointers, canaries, use after free, guard pages), option handling, threads, and `fork()`. The runner re-executes itself for each test, because options are read once per process. Every test lists the outcome it expects: a clean exit, `SIGABRT` with a given message, or `SIGSEGV`. `./tests/ottotest -l` lists the tests, and `./tests/ottotest <name>` runs one of them. |
+| `opts_global.c` | A program that defines `otto_malloc_options` gets those options. |
+| `conf_test.c` | The system-wide options file. It links a copy of the library built to read `tests/ottotest.conf` instead of `/etc/ottomalloc.conf`. |
+| `check_pagesize.sh`, `pagesize_test.c` | A build for the wrong page size refuses to start and says why. |
+| `check_exports.sh` | The shared library exports `otto_*` and nothing else. It uses `nm -D`, so it works on ELF systems (Linux, the BSDs) but not macOS. |
+| `suid.c` | Manual, because it needs root. `OTTO_MALLOC_OPTIONS` is ignored in set-user-ID programs. Instructions are in the file. |
 
-```sh
-cc -O1 <test>.c ../ottomalloc_linux.o -o <test> -lpthread
-```
+Some checks were confirmed to have teeth by mutation testing: the matching test fails when the corresponding protection is deliberately broken. That was done for in-place realloc clobbering, missing locks, missing fork handlers, usable size with canaries, the option variable name, and the freed-pointer check in `usable_size`.
 
-| Test | How to run | Result on the patched build |
-|------|------------|-----------------------------|
-| `poc.c` | `./poc usable0` | `usable_size(malloc(0))` is 0 (the original returned about 2^64) |
-|  | `./poc nullpool` | returns 0 (the original segfaulted) |
-| `poc2.c` | `./poc2 dfree` | `double free` reported, then abort (the original handed the same pointer to two live allocations) |
-|  | `MALLOC_OPTIONS=J ./poc2 junkoverflow` | `modified chunk-pointer`, and the neighbouring chunk is left intact |
-| `poc3.c` | `MALLOC_OPTIONS=a ./poc3 2>&1 \| od -c` (build with `-O0`) | clean message with no stack bytes (it overrides `readlink` to fail, to imitate FreeBSD without /proc) |
-| `nullpage.c` | `MALLOC_OPTIONS=a ./nullpage free 1` (also `realloc 1`, `usable 1`) | `bogus pointer` |
-| `guard.c` | `MALLOC_OPTIONS=G ./guard` | `guard ok` |
-| `suid.c` | `chmod 4755` it as root, then run as an unprivileged user with `MALLOC_OPTIONS=a` | aborts on the double free, which shows the environment is ignored |
-| `stress.c` | `MALLOC_OPTIONS=<opt> ./stress` | `ok`, using 4 threads, random malloc/calloc/realloc/free with content checks, and 20 forks |
-
-Option sets used for the regression run: (none), J, Z, G, F, S, R, `>>`, `<<<<<<<`, H, P, p, GJ.
+The 2010-based tests (`poc*.c`, `guard.c`, `nullpage.c`, `stress.c`) are in git under the tag `ottomalloc-2010-fixed`.

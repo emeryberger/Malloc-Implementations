@@ -1,0 +1,10 @@
+*.o
+*.a
+*.so
+*.core
+/tests/ottotest
+/tests/opts_global
+/tests/conf_test
+/tests/pagesize_test
+/tests/suid
+/tests/ottotest.conf
