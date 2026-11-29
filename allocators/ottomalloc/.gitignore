@@ -8,3 +8,13 @@
 /tests/pagesize_test
 /tests/suid
 /tests/ottotest.conf
+/tests/fuzz_ops
+/tests/fuzz_ops_libfuzzer
+/tests/fuzz_ops_tsan
+/tests/ottotest_pattern
+/tests/corpus/
+/tests/lf-crashes/
+/tests/fuzz-crash-*.bin
+fuzz-*.log
+crash-*
+/tests/dlclose_test

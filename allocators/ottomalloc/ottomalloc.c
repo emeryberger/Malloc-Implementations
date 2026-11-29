@@ -38,6 +38,7 @@
 #include <sys/param.h>
 #include <sys/queue.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -152,8 +153,17 @@ otto_explicit_bzero(void *p, size_t n)
 #elif defined(MAP_NOCORE)		/* FreeBSD, DragonFly */
 #define MAP_CONCEAL		MAP_NOCORE
 #elif defined(__linux__)
-/* No dump-exclusion mmap flag; MAP_NONBLOCK is ignored without MAP_POPULATE. */
-#define MAP_CONCEAL		MAP_NONBLOCK
+/*
+ * OTTO FIX (#3): Linux has no dump-exclusion mmap flag, but has
+ * madvise(MADV_DONTDUMP).  MAP_CONCEAL is a private bit that otto_mmap()
+ * strips before calling mmap(2) and turns into that madvise.
+ */
+#define OTTO_CONCEAL_BY_MADVISE
+#define MAP_CONCEAL		0x40000000
+#if (MAP_CONCEAL & (MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANON | \
+    MAP_NORESERVE | MAP_FIXED_NOREPLACE))
+#error "MAP_CONCEAL collides with a real mmap flag"
+#endif
 #elif defined(__APPLE__)
 #define MAP_CONCEAL		MAP_NOCACHE	/* a hint only */
 #elif defined(__CYGWIN__)
@@ -163,6 +173,28 @@ otto_explicit_bzero(void *p, size_t n)
 #else
 #error "define OTTO_MAP_CONCEAL: a harmless non-zero mmap(2) flag"
 #endif
+
+/*
+ * mmap(2) wrapper; on Linux it also implements MAP_CONCEAL (OTTO FIX #3).
+ */
+static void *
+otto_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	void *p;
+
+#if defined(OTTO_CONCEAL_BY_MADVISE)
+	p = mmap(addr, len, prot, flags & ~MAP_CONCEAL, fd, off);
+	if (p != MAP_FAILED && (flags & MAP_CONCEAL) &&
+	    madvise(p, len, MADV_DONTDUMP) != 0) {
+		munmap(p, len);
+		return MAP_FAILED;
+	}
+#else
+	p = mmap(addr, len, prot, flags, fd, off);
+#endif
+	return p;
+}
+#define mmap			otto_mmap
 
 /*
  * __MAP_NOREPLACE: realloc() grows a large block in place with
@@ -208,16 +240,20 @@ otto_getenv(const char *name)
 #include "ottomalloc.h"
 #pragma GCC visibility pop
 
-#define malloc			otto_malloc
-#define calloc			otto_calloc
-#define realloc			otto_realloc
-#define free			otto_free
-#define malloc_conceal		otto_malloc_conceal
-#define calloc_conceal		otto_calloc_conceal
-#define freezero		otto_freezero
-#define recallocarray		otto_recallocarray
-#define posix_memalign		otto_posix_memalign
-#define aligned_alloc		otto_aligned_alloc
+/*
+ * Upstream's entry points become otto_up_*; the exported otto_* functions
+ * (after the #include) set the pools up on first use, then call them.
+ */
+#define malloc			otto_up_malloc
+#define calloc			otto_up_calloc
+#define realloc			otto_up_realloc
+#define free			otto_up_free
+#define malloc_conceal		otto_up_malloc_conceal
+#define calloc_conceal		otto_up_calloc_conceal
+#define freezero		otto_up_freezero
+#define recallocarray		otto_up_recallocarray
+#define posix_memalign		otto_up_posix_memalign
+#define aligned_alloc		otto_up_aligned_alloc
 #define malloc_options		otto_malloc_options
 #define malloc_dump		otto_malloc_dump
 #define _malloc_init		otto_malloc_init_pools
@@ -235,6 +271,37 @@ void	_malloc_init(int);
 pthread_mutex_t otto_mutexes[_MALLOC_MUTEXES] = {
 	[0 ... _MALLOC_MUTEXES - 1] = PTHREAD_MUTEX_INITIALIZER
 };
+
+/*
+ * OTTO FIX (#8): bit n set = this thread holds (or is waiting for)
+ * otto_mutexes[n].  Upstream's recursion check (d->active) runs only after
+ * the lock is taken, so with real mutexes a thread re-entering malloc
+ * (from a signal handler) deadlocked on its own lock.  The bit is set
+ * before waiting so that no window is left unguarded.
+ */
+static _Thread_local uint32_t otto_held;
+
+#if _MALLOC_MUTEXES > 32
+#error "otto_held needs more bits"
+#endif
+
+void
+otto_malloc_lock(int n)
+{
+	uint32_t bit = (uint32_t)1 << n;
+
+	if (otto_held & bit)
+		wrterror(NULL, "recursive call");
+	otto_held |= bit;
+	pthread_mutex_lock(&otto_mutexes[n]);
+}
+
+void
+otto_malloc_unlock(int n)
+{
+	pthread_mutex_unlock(&otto_mutexes[n]);
+	otto_held &= ~((uint32_t)1 << n);
+}
 
 struct otto_tib *
 otto_tib_get(void)
@@ -258,14 +325,25 @@ otto_tib_get(void)
 int
 otto_read_conf(char *buf, size_t *lenp)
 {
+	struct stat st;
 	ssize_t n;
 	int fd;
 
 	if (*lenp == 0)
 		return -1;
-	fd = open(OTTO_MALLOC_CONF, O_RDONLY | O_CLOEXEC);
+	/*
+	 * OTTO FIX (#4): every program reads this at startup, so a FIFO or
+	 * device here must not hang or affect them all: open without
+	 * blocking and only read a regular file.
+	 */
+	fd = open(OTTO_MALLOC_CONF, O_RDONLY | O_CLOEXEC | O_NONBLOCK |
+	    O_NOCTTY);
 	if (fd < 0)
 		return -1;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return -1;
+	}
 	do
 		n = read(fd, buf, *lenp - 1);
 	while (n < 0 && errno == EINTR);
@@ -283,11 +361,14 @@ otto_read_conf(char *buf, size_t *lenp)
  * a thread that does not exist there.  malloc.c never holds two pool locks
  * at once, so taking them all in order cannot deadlock.
  */
+static pthread_mutex_t otto_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void
 otto_atfork_prepare(void)
 {
 	int i;
 
+	pthread_mutex_lock(&otto_init_lock);	/* taken before pool locks */
 	for (i = 0; i < _MALLOC_MUTEXES; i++)
 		_MALLOC_LOCK(i);
 }
@@ -299,6 +380,7 @@ otto_atfork_release(void)
 
 	for (i = _MALLOC_MUTEXES - 1; i >= 0; i--)
 		_MALLOC_UNLOCK(i);
+	pthread_mutex_unlock(&otto_init_lock);
 }
 
 #if !defined(MAP_EXCL) && defined(MAP_FIXED_NOREPLACE)
@@ -346,9 +428,243 @@ otto_init(void)
 #endif
 	pthread_atfork(otto_atfork_prepare, otto_atfork_release,
 	    otto_atfork_release);
-	/* Multi-pool mode from the start: OpenBSD switches when libpthread
-	 * starts its first thread; here we cannot tell, so always. */
-	_malloc_init(1);
+	/* The pools are set up on first use: otto_init_pools(). */
+	errno = saved_errno;
+}
+
+/*
+ * Pool memory is set up on the first allocation, not when the library
+ * loads, so that a program that never calls otto_* never pays for it (and
+ * cannot be aborted by it, e.g. under a tight address-space limit).  It is
+ * set up in multi-pool mode at once: OpenBSD switches when libpthread
+ * starts its first thread, which we cannot observe.
+ */
+static atomic_int otto_ready;
+
+static void
+otto_init_pools(void)
+{
+	int saved_errno = errno;
+
+	pthread_mutex_lock(&otto_init_lock);
+	if (!atomic_load_explicit(&otto_ready, memory_order_relaxed)) {
+		_malloc_init(1);
+		atomic_store_explicit(&otto_ready, 1, memory_order_release);
+	}
+	pthread_mutex_unlock(&otto_init_lock);
+	errno = saved_errno;
+}
+
+#define OTTO_READY()							\
+	do {								\
+		if (!atomic_load_explicit(&otto_ready,			\
+		    memory_order_acquire))				\
+			otto_init_pools();				\
+	} while (0)
+
+/* Allocating entry points set up the pools; freeing ones never do, so
+ * that a free() before any allocation is reported as exactly that. */
+void *
+otto_malloc(size_t size)
+{
+	OTTO_READY();
+	return otto_up_malloc(size);
+}
+
+void *
+otto_calloc(size_t nmemb, size_t size)
+{
+	OTTO_READY();
+	return otto_up_calloc(nmemb, size);
+}
+
+void *
+otto_realloc(void *ptr, size_t size)
+{
+	OTTO_READY();
+	return otto_up_realloc(ptr, size);
+}
+
+void
+otto_free(void *ptr)
+{
+	otto_up_free(ptr);
+}
+
+void *
+otto_malloc_conceal(size_t size)
+{
+	OTTO_READY();
+	return otto_up_malloc_conceal(size);
+}
+
+void *
+otto_calloc_conceal(size_t nmemb, size_t size)
+{
+	OTTO_READY();
+	return otto_up_calloc_conceal(nmemb, size);
+}
+
+void
+otto_freezero(void *ptr, size_t size)
+{
+	otto_up_freezero(ptr, size);
+}
+
+void *
+otto_recallocarray(void *ptr, size_t oldnmemb, size_t nmemb, size_t size)
+{
+	OTTO_READY();
+	return otto_up_recallocarray(ptr, oldnmemb, nmemb, size);
+}
+
+int
+otto_posix_memalign(void **memptr, size_t alignment, size_t size)
+{
+	OTTO_READY();
+	return otto_up_posix_memalign(memptr, alignment, size);
+}
+
+void *
+otto_aligned_alloc(size_t alignment, size_t size)
+{
+	OTTO_READY();
+	return otto_up_aligned_alloc(alignment, size);
+}
+
+/*
+ * On unload (dlclose) and at exit: release everything the pools hold once
+ * nothing is allocated any more -- region tables, cached free pages and
+ * the cache arrays, chunk bookkeeping pages.  Before, every dlopen/dlclose
+ * cycle leaked all of it (tens of MB with full caches).
+ *
+ * The pools themselves stay valid, just empty and with caching off,
+ * because this also runs at exit, where other destructors or threads still
+ * running may allocate afterwards.  So the pool descriptors (one mapping
+ * with a guard page on each side, ~56 KB for 8 pools) are the one thing
+ * kept: a thread may hold a pointer to its pool, and there is no portable
+ * way to tell dlclose() from exit.  If anything is still allocated,
+ * nothing is released: that memory must stay valid.
+ * Called with every lock held.
+ */
+#define OTTO_CHUNK_PAGES	64	/* chunk_pages in alloc_chunk_info() */
+#define OTTO_MAX_CI_PAGES	8192
+static void *otto_ci_pages[OTTO_MAX_CI_PAGES];
+
+static int
+otto_add_page(size_t *n, void *pg)
+{
+	size_t i;
+
+	for (i = 0; i < *n; i++)
+		if (otto_ci_pages[i] == pg)
+			return 0;
+	if (*n == OTTO_MAX_CI_PAGES)
+		return -1;
+	otto_ci_pages[(*n)++] = pg;
+	return 0;
+}
+
+static int
+otto_release_all(void)
+{
+	struct dir_info *d;
+	struct region_info *r;
+	struct chunk_info *ci;
+	size_t n = 0, i, k;
+	u_int p, b, j;
+
+	/* finish the frees still waiting in the delayed lists */
+	for (p = 0; p < mopts.malloc_mutexes; p++) {
+		d = mopts.malloc_pool[p];
+		for (k = 0; k <= MALLOC_DELAYED_CHUNK_MASK; k++) {
+			void *q = d->delayed_chunks[k];
+
+			if (q == NULL)
+				continue;
+			d->delayed_chunks[k] = NULL;
+			if ((r = find(d, q)) != NULL)
+				free_bytes(d, r, q);
+		}
+	}
+	for (p = 0; p < mopts.malloc_mutexes; p++)
+		if (mopts.malloc_pool[p]->regions_free !=
+		    mopts.malloc_pool[p]->regions_total)
+			return 0;			/* still in use */
+	for (p = 0; p < mopts.malloc_mutexes; p++) {
+		d = mopts.malloc_pool[p];
+		for (b = 0; b <= BUCKETS; b++)
+			LIST_FOREACH(ci, &d->chunk_info_list[b], entries)
+				if (otto_add_page(&n, MASK_POINTER(ci)))
+					return 0;
+		if (d->chunk_pages != NULL)
+			for (k = 0; k < OTTO_CHUNK_PAGES; k++)
+				if (otto_add_page(&n, (char *)d->chunk_pages +
+				    k * MALLOC_PAGESIZE))
+					return 0;
+	}
+
+	for (p = 0; p < mopts.malloc_mutexes; p++) {
+		d = mopts.malloc_pool[p];
+		if (d->r != NULL)
+			munmap(d->r, PAGEROUND(d->regions_total *
+			    sizeof(struct region_info)));
+		d->r = NULL;
+		d->regions_total = d->regions_free = 0;
+		for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
+			struct smallcache *c = &d->smallcache[j];
+
+			for (k = 0; k < c->length; k++)
+				munmap(c->pages[k], (j + 1) * MALLOC_PAGESIZE);
+			c->length = 0;
+		}
+		for (k = 0; k < d->bigcache_size; k++)
+			if (d->bigcache[k].psize != 0) {
+				munmap(d->bigcache[k].page,
+				    d->bigcache[k].psize << MALLOC_PAGESHIFT);
+				d->bigcache[k].page = NULL;
+				d->bigcache[k].psize = 0;
+			}
+		d->bigcache_used = 0;
+		/* the cache arrays: one mapping, laid out by _malloc_init() */
+		{
+			size_t sz = d->bigcache_size * sizeof(struct bigcache);
+			void *base = d->smallcache[0].pages;
+
+			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
+				sz += d->smallcache[j].max * sizeof(void *);
+				d->smallcache[j].max = 0;
+				d->smallcache[j].pages = NULL;
+			}
+			if (sz > 0 && base != NULL)
+				munmap(base, sz);
+			d->bigcache_size = 0;
+			d->bigcache = NULL;
+		}
+		for (b = 0; b <= BUCKETS; b++) {
+			LIST_INIT(&d->chunk_info_list[b]);
+			for (j = 0; j < MALLOC_CHUNK_LISTS; j++)
+				LIST_INIT(&d->chunk_dir[b][j]);
+		}
+		d->chunk_pages = NULL;
+		d->chunk_pages_used = 0;
+	}
+	for (i = 0; i < n; i++)
+		munmap(otto_ci_pages[i], MALLOC_PAGESIZE);
+	return 1;
+}
+
+__attribute__((destructor))
+static void
+otto_fini(void)
+{
+	int saved_errno = errno;
+
+	if (!atomic_load_explicit(&otto_ready, memory_order_acquire))
+		return;
+	otto_atfork_prepare();			/* every lock */
+	(void)otto_release_all();
+	otto_atfork_release();
 	errno = saved_errno;
 }
 

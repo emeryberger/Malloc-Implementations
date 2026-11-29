@@ -6,6 +6,7 @@
  * process.
  */
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdint.h>
@@ -22,16 +23,24 @@
 
 static int failures;
 static const char *self;
+static const char FIFO[] = "";	/* marker: make the file a FIFO */
 
 /* Write conf (NULL: no file), then see whether 'X' took effect. */
 static void
-check(const char *name, const char *conf, int expect_abort)
+check_mode(const char *name, const char *conf, int expect_abort,
+    const char *mode)
 {
 	int status, aborted;
 	pid_t pid;
 
 	unlink(OTTO_MALLOC_CONF);
-	if (conf != NULL) {
+	if (conf == FIFO) {
+		if (mkfifo(OTTO_MALLOC_CONF, 0600) != 0) {
+			perror("mkfifo");
+			failures++;
+			return;
+		}
+	} else if (conf != NULL) {
 		FILE *f = fopen(OTTO_MALLOC_CONF, "w");
 
 		if (f == NULL) {
@@ -44,7 +53,8 @@ check(const char *name, const char *conf, int expect_abort)
 	}
 	pid = fork();
 	if (pid == 0) {
-		execl(self, self, "child", (char *)NULL);
+		alarm(5);		/* a hang at startup fails the test */
+		execl(self, self, mode, (char *)NULL);
 		_exit(127);
 	}
 	waitpid(pid, &status, 0);
@@ -58,11 +68,32 @@ check(const char *name, const char *conf, int expect_abort)
 	}
 }
 
+static void
+check(const char *name, const char *conf, int expect_abort)
+{
+	check_mode(name, conf, expect_abort, "child");
+}
+
 int
 main(int argc, char *argv[])
 {
 	struct rlimit rl = { 0, 0 };
 
+	if (argc == 2 && strcmp(argv[1], "child-late") == 0) {
+		/*
+		 * Lazy init: options are read on the first allocation, not
+		 * when the library loads.  Write the file only now.
+		 */
+		FILE *f = fopen(OTTO_MALLOC_CONF, "w");
+
+		if (f == NULL)
+			return 2;
+		fputs("X\n", f);
+		fclose(f);
+		setrlimit(RLIMIT_CORE, &rl);
+		(void)otto_malloc(SIZE_MAX / 2);
+		return 0;		/* 'X' was not seen */
+	}
 	if (argc == 2 && strcmp(argv[1], "child") == 0) {
 		setrlimit(RLIMIT_CORE, &rl);
 		(void)otto_malloc(SIZE_MAX / 2);
@@ -78,6 +109,10 @@ main(int argc, char *argv[])
 	check("conf_long_line", "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 	    "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n", 1);
 	check("conf_empty", "", 0);
+	/* OTTO FIX (#4): a FIFO must not hang every program at startup */
+	check("conf_fifo_ignored", FIFO, 0);
+	/* nothing at load time: the file appears before the first malloc */
+	check_mode("conf_read_at_first_use", NULL, 1, "child-late");
 	unlink(OTTO_MALLOC_CONF);
 	return failures != 0;
 }

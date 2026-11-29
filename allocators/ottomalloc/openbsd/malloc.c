@@ -809,6 +809,13 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		u_short base = getrbyte(d);
 		u_short j;
 
+		/*
+		 * OTTO FIX (#6): with fewer than 4 slots (options '<<<<<' and
+		 * '<<<<<<' leave 2 and 1) the loop below never runs, and i
+		 * was used uninitialised to index bigcache[]: an out-of-
+		 * bounds read and write.  Start from the random slot.
+		 */
+		i = base & (d->bigcache_size - 1);
 		/* don't look through all slots */
 		for (j = 0; j < d->bigcache_size / 4; j++) {
 			i = (base + j) & (d->bigcache_size - 1);
@@ -839,7 +846,8 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			explicit_bzero(p, clear);
 		if (mopts.malloc_freeunmap) {
 			if (mprotect(p, sz, PROT_NONE))
-				wrterror(d, "mprotect %p", r);
+				/* OTTO FIX (#7): was r, possibly unset */
+				wrterror(d, "mprotect %p", p);
 		} else
 			junk_free(d->malloc_junk, p, sz);
 		d->bigcache[i].page = p;
@@ -1556,6 +1564,12 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 {
 	struct dir_info *pool = argpool;
 	struct region_info *r = find(pool, p);
+	/*
+	 * OTTO FIX (#10): argpool->func was read after argpool's lock was
+	 * dropped, racing with the thread that holds it (TSan).  Only the
+	 * name in error messages was affected; take a copy while locked.
+	 */
+	const char *func = argpool->func;
 
 	if (r == NULL) {
 		u_int i, nmutexes;
@@ -1573,15 +1587,33 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 			r = find(pool, p);
 			if (r != NULL) {
 				*saved_function = pool->func;
-				pool->func = argpool->func;
+				pool->func = func;
 				break;
 			}
 		}
-		if (r == NULL)
-			wrterror(argpool, "bogus pointer (double free?) %p", p);
+		if (r == NULL) {
+			pool->func = func;	/* OTTO FIX (#10) */
+			wrterror(pool, "bogus pointer (double free?) %p", p);
+		}
 	}
 	*foundpool = pool;
 	return r;
+}
+
+/*
+ * OTTO FIX (#2): is p still waiting in the delayed-free list?  Without
+ * this, a second free() of p was caught only if it drew the same one of
+ * the 16 slots, and realloc() of a freed p could return it as live.
+ * Sixteen pointer compares; the 'F' option additionally validates junk.
+ */
+static inline void
+check_delayed(struct dir_info *pool, void *p, const char *what)
+{
+	u_int i;
+
+	for (i = 0; i <= MALLOC_DELAYED_CHUNK_MASK; i++)
+		if (pool->delayed_chunks[i] == p)
+			wrterror(pool, "%s %p", what, p);
 }
 
 static void
@@ -1667,6 +1699,8 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			wrterror(pool, "internal struct corrupt");
 		find_chunknum(pool, info, p, mopts.chunk_canaries);
 
+		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
+			check_delayed(pool, p, "double free");
 		if (mopts.malloc_freecheck) {
 			for (i = 0; i <= MALLOC_DELAYED_CHUNK_MASK; i++) {
 				tmp = pool->delayed_chunks[i];
@@ -1804,6 +1838,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 
 	REALSIZE(oldsz, r);
 	if (oldsz <= MALLOC_MAXCHUNK) {
+		check_delayed(pool, p, "realloc of freed pointer"); /* OTTO FIX (#2) */
 		if (DO_STATS || mopts.chunk_canaries) {
 			info = (struct chunk_info *)r->size;
 			chunknum = find_chunknum(pool, info, p, 0);
@@ -2060,7 +2095,18 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 		if (sz - mopts.malloc_guard < oldsize)
 			wrterror(pool, "recorded size %zu < %zu",
 			    sz - mopts.malloc_guard, oldsize);
-		if (oldsize < (sz - mopts.malloc_guard) / 2)
+		/*
+		 * OTTO FIX (#1): posix_memalign() and aligned_alloc() record
+		 * a whole page for any smaller request, so for a one-page
+		 * block every old size up to a page is legitimate.
+		 * OTTO FIX (#5): realloc() shrinks a block in place, keeping
+		 * the old recorded size, whenever the new size still needs
+		 * more than half of the pages.  Accept every old size such a
+		 * realloc can leave behind; compare in pages, as it does.
+		 */
+		if (PAGEROUND(oldsize + mopts.malloc_guard) <=
+		    PAGEROUND(sz) / 2 &&
+		    sz - mopts.malloc_guard != MALLOC_PAGESIZE)
 			wrterror(pool,
 			    "recorded size %zu inconsistent with %zu",
 			    sz - mopts.malloc_guard, oldsize);
@@ -2076,7 +2122,14 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 	} else
 		memcpy(newptr, p, newsize);
 
-	ofree(&pool, p, 1, 0, oldsize);
+	/*
+	 * OTTO FIX (#1): discard the whole old block, not just oldsize
+	 * bytes.  The old size is now allowed to be smaller than the block
+	 * (see above), and recallocarray() promises that memory becoming
+	 * unallocated is cleared.
+	 */
+	ofree(&pool, p, 1, 0,
+	    sz > MALLOC_MAXCHUNK ? sz - mopts.malloc_guard : sz);
 
 done:
 	if (*argpool != pool) {
@@ -2220,6 +2273,7 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 {
 	size_t psz;
 	void *p, *caller = NULL;
+	size_t reqsz = sz;		/* OTTO FIX (#1) */
 
 	/* If between half a page and a page, avoid MALLOC_MOVE. */
 	if (sz > MALLOC_MAXCHUNK && sz < MALLOC_PAGESIZE)
@@ -2239,7 +2293,28 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 				pof2 <<= 1;
 		} else
 			pof2 = sz;
-		return omalloc(pool, pof2, zero_fill);
+		p = omalloc(pool, pof2, zero_fill);
+		/*
+		 * OTTO FIX (#1): the chunk was sized for the alignment, not
+		 * the request.  With canaries, record the requested size and
+		 * put the canary right after it, as malloc() does; otherwise
+		 * recallocarray() rejects the true old size, and overflows
+		 * into the padding go unnoticed.
+		 */
+		if (p != NULL && mopts.chunk_canaries &&
+		    pof2 <= MALLOC_MAXCHUNK && reqsz < pof2) {
+			struct region_info *r = find(pool, p);
+			struct chunk_info *info;
+			uint32_t chunknum;
+
+			if (r == NULL)
+				wrterror(pool, "bogus pointer %p", p);
+			info = (struct chunk_info *)r->size;
+			chunknum = find_chunknum(pool, info, p, 0);
+			info->bits[info->offset + chunknum] = reqsz;
+			fill_canary(p, reqsz, B2SIZE(info->bucket));
+		}
+		return p;
 	}
 
 	if (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {
@@ -2343,11 +2418,11 @@ aligned_alloc(size_t alignment, size_t size)
 		errno = EINVAL;
 		return NULL;
 	}
-	/* Per spec, size should be a multiple of alignment */
-	if ((size & (alignment - 1)) != 0) {
-		errno = EINVAL;
-		return NULL;
-	}
+	/*
+	 * OTTO FIX (#9): C11 required size to be a multiple of alignment;
+	 * C17 and C23 dropped that rule (DR 460) and glibc never enforced
+	 * it.  omemalign() handles any size, so accept them all.
+	 */
 
 	PROLOGUE(getpool(), "aligned_alloc")
 	SET_CALLER(d, caller(d));

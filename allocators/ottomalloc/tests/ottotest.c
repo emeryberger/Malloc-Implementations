@@ -14,6 +14,7 @@
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <pthread.h>
@@ -56,6 +57,101 @@ check_fill(const unsigned char *p, size_t n, unsigned seed)
 		if (p[i] != (unsigned char)(seed + i * 31))
 			return 0;
 	return 1;
+}
+
+/*
+ * OTTO FIX (#6), found by the build matrix: with the page cache shrunk to
+ * 1 or 2 slots ('<<<<<<' / '<<<<<'), unmap() indexed the big cache with an
+ * uninitialised variable when freeing a 33-512 page block.  Shown reliably
+ * by the -ftrivial-auto-var-init=pattern build (tests/ottotest_pattern).
+ */
+static void
+t_bigcache_tiny(void)
+{
+	int i;
+
+	for (i = 0; i < 200; i++) {
+		size_t sz = (size_t)(33 + i % 400) * 4096;
+		char *p = otto_malloc(sz), *q = otto_malloc(sz / 2);
+
+		CHECK(p != NULL && q != NULL);
+		memset(p, 1, sz);
+		otto_free(p);
+		otto_free(q);
+	}
+}
+
+/*
+ * The library's destructor (which releases its metadata when nothing is
+ * allocated, so that dlclose() does not leak) must leave it usable: code
+ * that runs later at exit -- a destructor that runs after ours, or a
+ * thread still busy -- can keep allocating.
+ */
+static volatile int late_check_armed;
+
+__attribute__((destructor(101)))	/* runs after default destructors */
+static void
+late_check(void)
+{
+	char *p, *q;
+
+	if (!late_check_armed)
+		return;
+	p = otto_malloc(5000);
+	q = otto_malloc(10);
+	if (p == NULL || q == NULL)
+		_exit(4);
+	memset(p, 1, 5000);
+	otto_free(p);
+	otto_free(q);
+	_exit(0);		/* the expected way out */
+}
+
+static void
+t_alloc_after_destructor(void)
+{
+	otto_free(otto_malloc(100));	/* nothing live at exit */
+	late_check_armed = 1;
+	exit(3);			/* 3 if late_check never ran */
+}
+
+static volatile int busy_stop;
+
+static void *
+busy(void *arg)
+{
+	size_t n = (size_t)(uintptr_t)arg;
+
+	for (;;) {
+		n = (n * 1103515245 + 12345) & 0xfffff;
+		otto_free(otto_malloc(n % 300000 + 1));
+	}
+	return NULL;
+}
+
+/* exit() while other threads are allocating must still exit cleanly. */
+static void
+t_exit_while_busy(void)
+{
+	int i, status;
+
+	for (i = 0; i < 20; i++) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			pthread_t t;
+			int k;
+
+			for (k = 0; k < 8; k++)
+				pthread_create(&t, NULL, busy,
+				    (void *)(uintptr_t)(k + 1));
+			usleep(20000);
+			exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
 }
 
 /* ---------------------------------------------------------------- basic */
@@ -340,17 +436,61 @@ t_memalign_invalid(void)
 	CHECK(p == (void *)1);
 }
 
+/*
+ * OTTO FIX (#9): C17 and C23 dropped C11's rule that the size be a multiple
+ * of the alignment, and glibc never enforced it; upstream still returned
+ * EINVAL, breaking callers written for those.  Any size now works; a bad
+ * alignment is still EINVAL.
+ */
 static void
 t_aligned_alloc(void)
 {
-	void *p = otto_aligned_alloc(64, 640);
+	static const size_t cases[][2] = {
+		{ 64, 640 }, { 64, 100 }, { 16, 17 }, { 4096, 1 },
+		{ 8192, 5000 }, { 1 << 20, 3 }, { 1, 0 }, { 2, 3 },
+	};
+	size_t i;
 
-	CHECK(p != NULL && ((uintptr_t)p & 63) == 0);
-	otto_free(p);
-	errno = 0;
-	CHECK(otto_aligned_alloc(64, 100) == NULL && errno == EINVAL);
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		size_t al = cases[i][0], sz = cases[i][1];
+		char *p = otto_aligned_alloc(al, sz);
+
+		CHECK(p != NULL && ((uintptr_t)p & (al - 1)) == 0);
+		CHECK(otto_malloc_usable_size(p) >= sz);
+		memset(p, 0x77, sz);
+		otto_free(p);
+	}
 	errno = 0;
 	CHECK(otto_aligned_alloc(48, 96) == NULL && errno == EINVAL);
+	errno = 0;
+	CHECK(otto_aligned_alloc(0, 16) == NULL && errno == EINVAL);
+}
+
+/*
+ * OTTO FIX (#8): calling malloc again on a thread that is already inside
+ * it (here: from a signal handler) used to deadlock silently on the pool
+ * mutex, because the lock is taken before upstream's recursion check.  It
+ * now aborts with "recursive call".
+ */
+static void
+reenter(int sig)
+{
+	(void)sig;
+	otto_free(otto_malloc(100));
+}
+
+static void
+t_signal_reentry(void)
+{
+	struct itimerval it = { { 0, 50 }, { 0, 50 } };
+	int i;
+
+	/* CPU-time timer: the runner's alarm() stays as the hang watchdog,
+	 * and a thread blocked on a lock gets no further SIGPROFs */
+	signal(SIGPROF, reenter);
+	setitimer(ITIMER_PROF, &it, NULL);
+	for (i = 0; i < 100000000; i++)
+		otto_free(otto_malloc(1 + (size_t)i % 5000));
 }
 
 static void
@@ -371,6 +511,123 @@ t_recallocarray(void)
 	errno = 0;
 	CHECK(otto_recallocarray(NULL, 0, SIZE_MAX / 2, 3) == NULL);
 	CHECK(errno == ENOMEM);
+}
+
+/*
+ * OTTO FIX (#1), found by fuzzing upstream rev 1.303: posix_memalign() and
+ * aligned_alloc() round small requests up (1282 bytes at 4096 alignment
+ * became a 4096-byte block), and recallocarray() then rejected the correct
+ * old size and aborted.  The man page allows the size of any earlier
+ * allocation.
+ */
+static void
+t_recallocarray_memalign(void)
+{
+	static const size_t cases[][2] = {	/* alignment, size */
+		{ 4096, 1282 }, { 4096, 1 }, { 2048, 600 }, { 64, 3 },
+		{ 8192, 100 }, { 65536, 3000 }, { 4096, 3000 }, { 16, 2500 },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		size_t al = cases[i][0], sz = cases[i][1];
+		unsigned char *p = NULL;
+		size_t j;
+
+		CHECK(otto_posix_memalign((void **)&p, al, sz) == 0);
+		fill(p, sz, 4);
+		p = otto_recallocarray(p, sz, sz + 5000, 1);
+		CHECK(p != NULL && check_fill(p, sz, 4));
+		for (j = sz; j < sz + 5000; j++)
+			CHECK(p[j] == 0);
+		otto_free(p);
+
+		p = otto_aligned_alloc(al, al * ((sz + al - 1) / al));
+		CHECK(p != NULL);
+		p = otto_recallocarray(p, al * ((sz + al - 1) / al), 7, 1);
+		CHECK(p != NULL);
+		otto_free(p);
+	}
+}
+
+/* OTTO FIX (#1), found by fuzzing: zero-size aligned requests too. */
+static void
+t_recallocarray_aligned_zero(void)
+{
+	void *p = otto_aligned_alloc(256, 0);
+
+	CHECK(p != NULL);
+	p = otto_recallocarray(p, 0, 10, 1);
+	CHECK(p != NULL);
+	otto_free(p);
+}
+
+/*
+ * OTTO FIX (#5), found by fuzzing: realloc() may shrink a large block in
+ * place and keep its old recorded size (so the spare pages are unmapped
+ * later).  recallocarray() with the new, correct size then failed
+ * upstream's "at least half the recorded size" check: 8438 -> 4097 has a
+ * recorded 8438, half of which is 4219.
+ */
+static void
+t_recallocarray_after_shrink(void)
+{
+	static const size_t cases[][2] = {	/* from, to */
+		{ 8438, 4097 }, { 66306, 32769 }, { 149829, 74150 },
+		{ 1 << 20, (1 << 19) + 1 },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		unsigned char *p = otto_malloc(cases[i][0]);
+
+		fill(p, cases[i][0], 2);
+		p = otto_realloc(p, cases[i][1]);
+		CHECK(p != NULL && check_fill(p, cases[i][1], 2));
+		p = otto_recallocarray(p, cases[i][1], cases[i][1] + 1, 1);
+		CHECK(p != NULL && check_fill(p, cases[i][1], 2));
+		CHECK(p[cases[i][1]] == 0);
+		otto_free(p);
+	}
+}
+
+/* With canaries, aligned chunks get the same overflow check as malloc. */
+static void
+t_memalign_canary_exact(void)
+{
+	void *p = NULL;
+
+	CHECK(otto_posix_memalign(&p, 1024, 100) == 0);
+	CHECK(otto_malloc_usable_size(p) == 100);
+	otto_free(p);
+}
+
+static void
+t_memalign_canary_overflow(void)
+{
+	char *p = NULL;
+
+	CHECK(otto_posix_memalign((void **)&p, 1024, 100) == 0);
+	p[100] = 'x';
+	otto_free(p);
+}
+
+/* The misuse checks that remain: an old size larger than the block ... */
+static void
+t_recallocarray_oldsize_too_big(void)
+{
+	char *p = otto_malloc(100000);
+
+	(void)otto_recallocarray(p, 200000, 300000, 1);
+}
+
+/* ... or far smaller than a block bigger than a page. */
+static void
+t_recallocarray_oldsize_too_small(void)
+{
+	char *p = otto_malloc(100000);
+
+	(void)otto_recallocarray(p, 100, 300000, 1);
 }
 
 static void
@@ -520,6 +777,119 @@ t_double_free_default(void)
 	for (i = 0; i < N; i++)
 		otto_free(v[i]);
 }
+
+/*
+ * OTTO FIX (#2): a double free inside the delayed-free window is caught at
+ * once with default options.  Upstream only caught it when both frees
+ * happened to pick the same one of 16 slots, or later, and missed it
+ * entirely if the chunk was handed out again in between.
+ */
+static void
+t_double_free_immediate(void)
+{
+	int i, status;
+
+	/* each child double-frees once and then carries on as if fine */
+	for (i = 0; i < 32; i++) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			void *p = otto_malloc(32);
+
+			otto_free(p);
+			otto_free(p);
+			_exit(0);	/* not caught */
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	}
+}
+
+/* Upstream returned a freed chunk as live when the new size fit in it. */
+static void
+t_realloc_after_free(void)
+{
+	char *keep = otto_malloc(32), *p = otto_malloc(32);
+
+	otto_free(p);
+	p = otto_realloc(p, 30);
+	otto_free(keep);
+}
+
+static void
+t_freezero_after_free(void)
+{
+	char *p = otto_malloc(32);
+
+	otto_free(p);
+	otto_freezero(p, 32);
+}
+
+static void
+t_recallocarray_after_free(void)
+{
+	char *p = otto_malloc(32);
+
+	otto_free(p);
+	(void)otto_recallocarray(p, 32, 33, 1);
+}
+
+#if defined(__linux__)
+/* Is every mapping that contains [p, p+len) marked "dd" (no dump)? */
+static int
+not_dumped(void *p, size_t len)
+{
+	FILE *f = fopen("/proc/self/smaps", "r");
+	char line[512];
+	uintptr_t lo = 0, hi = 0, a = (uintptr_t)p;
+	int in = 0, result = -1;
+
+	CHECK(f != NULL);
+	while (fgets(line, sizeof(line), f) != NULL) {
+		unsigned long s, e;
+
+		if (sscanf(line, "%lx-%lx ", &s, &e) == 2) {
+			lo = s;
+			hi = e;
+			in = a >= lo && a < hi;
+			continue;
+		}
+		if (in && strncmp(line, "VmFlags:", 8) == 0) {
+			result = strstr(line, " dd") != NULL;
+			if (!result || a + len <= hi)
+				break;
+			a = hi;		/* continues in the next mapping */
+		}
+	}
+	fclose(f);
+	return result == 1;
+}
+
+/*
+ * OTTO FIX (#3): memory from malloc_conceal() stays out of core dumps,
+ * as on OpenBSD (MAP_CONCEAL); and ordinary memory is still dumped.
+ */
+static void
+t_conceal_nodump(void)
+{
+	static const size_t sizes[] = { 10, 2000, 3000, 5000, 1 << 20 };
+	size_t i;
+
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		char *p = otto_malloc_conceal(sizes[i]);
+		char *q = otto_malloc(sizes[i]);
+
+		CHECK(p != NULL && q != NULL);
+		CHECK(not_dumped(p, sizes[i]));
+		CHECK(!not_dumped(q, sizes[i]));
+		p = otto_realloc(p, sizes[i] * 3);	/* still concealed */
+		CHECK(not_dumped(p, sizes[i] * 3));
+		otto_free(p);
+		otto_free(q);
+	}
+}
+#endif
 
 static void
 t_free_interior_chunk(void)
@@ -837,6 +1207,10 @@ static const struct test tests[] = {
 	{ "small_sizes",	t_small_sizes,		NULL,	E_OK, NULL },
 	{ "small_sizes_S",	t_small_sizes,		OPT("S"), E_OK, NULL },
 	{ "large_sizes",	t_large_sizes,		NULL,	E_OK, NULL },
+	{ "bigcache_1_slot",	t_bigcache_tiny,	OPT("<<<<<<"), E_OK, NULL },
+	{ "bigcache_2_slots",	t_bigcache_tiny,	OPT("<<<<<"), E_OK, NULL },
+	{ "bigcache_4_slots",	t_bigcache_tiny,	OPT("<<<<"), E_OK, NULL },
+	{ "bigcache_off",	t_bigcache_tiny,	OPT("<<<<<<<"), E_OK, NULL },
 	{ "large_sizes_GJ",	t_large_sizes,		OPT("GJ"), E_OK, NULL },
 	{ "many_live",		t_many_live,		NULL,	E_OK, NULL },
 	{ "many_live_C",	t_many_live,		OPT("C"), E_OK, NULL },
@@ -858,7 +1232,31 @@ static const struct test tests[] = {
 	{ "memalign",		t_memalign,		NULL,	E_OK, NULL },
 	{ "memalign_invalid",	t_memalign_invalid,	NULL,	E_OK, NULL },
 	{ "aligned_alloc",	t_aligned_alloc,	NULL,	E_OK, NULL },
+	{ "aligned_alloc_C",	t_aligned_alloc,	OPT("C"), E_OK, NULL },
+	{ "signal_reentry",	t_signal_reentry,	NULL,	E_ABORT,
+	    "recursive call" },
 	{ "recallocarray",	t_recallocarray,	NULL,	E_OK, NULL },
+	{ "recallocarray_memalign", t_recallocarray_memalign, NULL, E_OK, NULL },
+	{ "recallocarray_memalign_C", t_recallocarray_memalign, OPT("C"),
+	    E_OK, NULL },
+	{ "recallocarray_memalign_G", t_recallocarray_memalign, OPT("G"),
+	    E_OK, NULL },
+	{ "recallocarray_aligned_zero", t_recallocarray_aligned_zero, NULL,
+	    E_OK, NULL },
+	{ "recallocarray_aligned_zero_C", t_recallocarray_aligned_zero,
+	    OPT("C"), E_OK, NULL },
+	{ "recallocarray_after_shrink", t_recallocarray_after_shrink, NULL,
+	    E_OK, NULL },
+	{ "recallocarray_after_shrink_F", t_recallocarray_after_shrink,
+	    OPT("F"), E_OK, NULL },
+	{ "memalign_canary_exact", t_memalign_canary_exact, OPT("C"),
+	    E_OK, NULL },
+	{ "memalign_canary_overflow", t_memalign_canary_overflow, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "recallocarray_too_big", t_recallocarray_oldsize_too_big, NULL,
+	    E_ABORT, "recorded size" },
+	{ "recallocarray_too_small", t_recallocarray_oldsize_too_small, NULL,
+	    E_ABORT, "inconsistent" },
 	{ "freezero",		t_freezero,		NULL,	E_OK, NULL },
 	{ "freezero_C",		t_freezero,		OPT("C"), E_OK, NULL },
 	{ "conceal",		t_conceal,		NULL,	E_OK, NULL },
@@ -873,6 +1271,18 @@ static const struct test tests[] = {
 	    "double free" },
 	{ "double_free_default", t_double_free_default,	NULL,	E_ABORT,
 	    "double free" },
+	{ "double_free_immediate", t_double_free_immediate, NULL, E_OK, NULL },
+	{ "realloc_after_free",	t_realloc_after_free,	NULL,	E_ABORT,
+	    "realloc of freed pointer" },
+	{ "realloc_after_free_F", t_realloc_after_free,	OPT("F"), E_ABORT,
+	    "realloc of freed pointer" },
+	{ "freezero_after_free", t_freezero_after_free,	NULL,	E_ABORT,
+	    "double free" },
+	{ "recallocarray_after_free", t_recallocarray_after_free, NULL,
+	    E_ABORT, "double free" },
+#if defined(__linux__)
+	{ "conceal_nodump",	t_conceal_nodump,	NULL,	E_OK, NULL },
+#endif
 	{ "free_interior_chunk", t_free_interior_chunk,	NULL,	E_ABORT,
 	    "modified chunk-pointer" },
 	{ "free_misaligned_chunk", t_free_misaligned_chunk, NULL, E_ABORT,
@@ -888,7 +1298,9 @@ static const struct test tests[] = {
 	{ "free_libc_pointer",	t_free_libc_pointer,	NULL,	E_ABORT,
 	    "bogus pointer" },
 	{ "free_before_init",	t_free_before_init,	NULL,	E_ABORT,
-	    "bogus pointer" },
+	    "called before allocation" },
+	{ "alloc_after_destructor", t_alloc_after_destructor, NULL, E_OK, NULL },
+	{ "exit_while_busy",	t_exit_while_busy,	NULL,	E_OK, NULL },
 	{ "usable_size_freed",	t_usable_size_freed,	NULL,	E_ABORT,
 	    "already freed" },
 	{ "overflow_canary",	t_overflow_canary,	OPT("C"), E_ABORT,
