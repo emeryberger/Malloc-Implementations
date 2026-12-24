@@ -1,0 +1,46 @@
+name: Test allocators
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.allocator }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        allocator: [jemalloc, mimalloc, snmalloc, Hoard, DieHard, mesh, TLSF, dlmalloc]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Fetch the allocator
+        run: |
+          if git config -f .gitmodules "submodule.allocators/$ALLOCATOR.path"; then
+            git submodule update --init --depth 1 "allocators/$ALLOCATOR"
+          fi
+        env:
+          ALLOCATOR: ${{ matrix.allocator }}
+      - name: Install autoconf
+        if: runner.os == 'macOS' && matrix.allocator == 'jemalloc'
+        run: brew install autoconf
+      - name: Build and test
+        run: ci/test.sh "$ALLOCATOR"
+        env:
+          ALLOCATOR: ${{ matrix.allocator }}
