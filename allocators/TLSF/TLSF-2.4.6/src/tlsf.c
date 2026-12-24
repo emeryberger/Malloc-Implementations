@@ -136,12 +136,18 @@
 /* than 128 bytes */
 #define SMALL_BLOCK	(128)
 #define REAL_FLI	(MAX_FLI - FLI_OFFSET)
+/* Free blocks of this size or more do not have a list of their own: they are
+ * all kept in the last one. */
+#define MAX_MAPPED_SIZE	((size_t) 1 << MAX_FLI)
+/* The largest request that can be served: the lower bound of the last list.
+ * MAPPING_SEARCH would round anything bigger up to MAX_MAPPED_SIZE. */
+#define MAX_REQUEST	(MAX_MAPPED_SIZE - (MAX_MAPPED_SIZE >> (MAX_LOG2_SLI + 1)))
 #define MIN_BLOCK_SIZE	(sizeof (free_ptr_t))
 #define BHDR_OVERHEAD	(sizeof (bhdr_t) - MIN_BLOCK_SIZE)
 #define TLSF_SIGNATURE	(0x2A59FA59)
 
 #define	PTR_MASK	(sizeof(void *) - 1)
-#define BLOCK_SIZE	(0xFFFFFFFF - PTR_MASK)
+#define BLOCK_SIZE	(~(size_t) PTR_MASK)
 
 #define GET_NEXT_BLOCK(_addr, _r) ((bhdr_t *) ((char *) (_addr) + (_r)))
 #define	MEM_ALIGN		  ((BLOCK_ALIGN) - 1)
@@ -332,6 +338,9 @@ static __inline__ void MAPPING_INSERT(size_t _r, int *_fl, int *_sl)
     if (_r < SMALL_BLOCK) {
         *_fl = 0;
         *_sl = _r / (SMALL_BLOCK / MAX_SLI);
+    } else if (_r >= MAX_MAPPED_SIZE) {
+        *_fl = REAL_FLI - 1;
+        *_sl = MAX_SLI - 1;
     } else {
         *_fl = ms_bit(_r);
         *_sl = (_r >> (*_fl - MAX_LOG2_SLI)) - MAX_SLI;
@@ -708,6 +717,9 @@ void *malloc_ex(size_t size, void *mem_pool)
     int fl, sl;
     size_t tmp_size;
 
+    if (size > MAX_REQUEST)
+        return NULL;
+
     size = (size < MIN_BLOCK_SIZE) ? MIN_BLOCK_SIZE : ROUNDUP_SIZE(size);
 
     /* Rounding up the requested size and calculating fl and sl */
@@ -858,6 +870,9 @@ void *realloc_ex(void *ptr, size_t new_size, void *mem_pool)
         free_ex(ptr, mem_pool);
         return NULL;
     }
+
+    if (new_size > MAX_REQUEST)
+        return NULL;
 
     b = (bhdr_t *) ((char *) ptr - BHDR_OVERHEAD);
     next_b = GET_NEXT_BLOCK(b->ptr.buffer, b->size & BLOCK_SIZE);

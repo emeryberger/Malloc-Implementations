@@ -1,7 +1,7 @@
 WARNINGS = -Wextra -Wall -Wwrite-strings -Wstrict-prototypes \
            -Wmissing-prototypes -Wno-long-long -Wstrict-aliasing=2
 
-HEAP_LAYERS = ../../../Heap-Layers
+HEAP_LAYERS = ../../../../Heap-Layers
 
 CFLAGS+= -g -O2 -fPIC  -I$(HEAP_LAYERS) # $(WARNINGS)
 CFLAGS+= -DTLSF_USE_LOCKS=1
