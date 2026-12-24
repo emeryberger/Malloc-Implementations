@@ -26,7 +26,6 @@ add_library(tlsf SHARED
   src/tlsf.c
   src/tlsf-shim.cpp
   ${ALLOC8_INTERPOSE_SOURCES}
-  ${ALLOC8_COMMON_SOURCES}
 )
 target_compile_definitions(tlsf PRIVATE TLSF_USE_LOCKS=1 USE_MMAP=1)
 set_target_properties(tlsf PROPERTIES C_VISIBILITY_PRESET hidden)
