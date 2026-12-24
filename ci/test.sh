@@ -53,6 +53,8 @@ DieHard)
   library=$out/libdiehard.$ext
   # Known bug: larger alignments are not honored.
   options+=(--max-align=4096)
+  # Known bug: the Linux library does not define aligned_alloc.
+  [ $ext = dylib ] || options+=(--no-aligned-alloc)
   ;;
 mesh)
   cmake_build mesh
@@ -67,6 +69,8 @@ TLSF)
 dlmalloc)
   cmake_build dlmalloc/dlmalloc286
   library=$out/libdlmalloc.$ext
+  # It predates aligned_alloc, and does not protect its locks across fork.
+  options+=(--no-aligned-alloc --no-fork)
   [ $ext = so ] || linked=1
   ;;
 *)

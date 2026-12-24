@@ -3,6 +3,8 @@
 //   test-allocator [library [options]]
 //
 //   --max-align=N   do not ask for alignments above N
+//   --no-aligned-alloc  do not use aligned_alloc
+//   --no-fork       do not fork while other threads are allocating
 //   --no-huge       do not check that absurdly large requests return NULL
 //
 // The options exist to work around known bugs; see ci/test.sh.
@@ -16,13 +18,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -59,13 +62,39 @@ static size_t usable_size(void *p) {
 #endif
 }
 
+// std::thread allocates in this program but frees in the C++ library, which can
+// use a different allocator when ours is linked in rather than interposed.
+class Threads {
+public:
+  void start(std::function<void()> f) {
+    pthread_t id;
+    CHECK(!pthread_create(&id, nullptr, run, new std::function<void()>(f)));
+    ids.push_back(id);
+  }
+  void join() {
+    for (pthread_t id : ids)
+      CHECK(!pthread_join(id, nullptr));
+    ids.clear();
+  }
+
+private:
+  static void *run(void *p) {
+    auto f = (std::function<void()> *)p;
+    (*f)();
+    delete f;
+    return nullptr;
+  }
+  std::vector<pthread_t> ids;
+};
+
 static const char *baseName(const char *path) {
   const char *slash = strrchr(path, '/');
   return slash ? slash + 1 : path;
 }
 
-static void checkInterposed(const char *library) {
+static void checkInterposed(const char *library, bool alignedAlloc) {
 #ifdef __APPLE__
+  (void)alignedAlloc;
   bool loaded = false;
   for (uint32_t i = 0; i < _dyld_image_count(); i++)
     loaded |= !strcmp(baseName(_dyld_get_image_name(i)), baseName(library));
@@ -93,6 +122,8 @@ static void checkInterposed(const char *library) {
 #else
   for (const char *name : {"malloc", "free", "calloc", "realloc",
                            "posix_memalign", "aligned_alloc"}) {
+    if (!alignedAlloc && !strcmp(name, "aligned_alloc"))
+      continue;
     Dl_info info;
     void *symbol = dlsym(RTLD_DEFAULT, name);
     CHECK(symbol && dladdr(symbol, &info) && info.dli_fname);
@@ -147,7 +178,7 @@ static void checkBasics(bool huge) {
   free(p);
 }
 
-static void checkAlignment(size_t maxAlign) {
+static void checkAlignment(size_t maxAlign, bool alignedAlloc) {
   for (size_t align = sizeof(void *); align <= maxAlign; align *= 2) {
     std::vector<void *> held;
     for (size_t size : {1, 24, 100, 4096, 10000, 200000}) {
@@ -157,6 +188,8 @@ static void checkAlignment(size_t maxAlign) {
       memset(p, 1, size);
       held.push_back(p);
 
+      if (!alignedAlloc)
+        continue;
       size_t rounded = (size + align - 1) & ~(align - 1);
       p = aligned_alloc(align, rounded);
       CHECK(p && (uintptr_t)p % align == 0);
@@ -249,17 +282,14 @@ static void churn(unsigned seed, int operations) {
 
 static void checkThreads() {
   // Long-lived threads, then many short-lived ones.
-  std::vector<std::thread> threads;
+  Threads threads;
   for (unsigned i = 0; i < 8; i++)
-    threads.emplace_back(churn, i + 1, 100000);
-  for (auto &t : threads)
-    t.join();
+    threads.start([i] { churn(i + 1, 100000); });
+  threads.join();
   for (unsigned round = 0; round < 50; round++) {
-    threads.clear();
     for (unsigned i = 0; i < 8; i++)
-      threads.emplace_back(churn, round * 8 + i, 500);
-    for (auto &t : threads)
-      t.join();
+      threads.start([=] { churn(round * 8 + i, 500); });
+    threads.join();
   }
   for (Object &o : exchange) {
     o.check();
@@ -270,9 +300,9 @@ static void checkThreads() {
 
 static void checkFork() {
   std::atomic<bool> stop{false};
-  std::vector<std::thread> threads;
+  Threads threads;
   for (int i = 0; i < 3; i++)
-    threads.emplace_back([&stop] {
+    threads.start([&stop] {
       while (!stop)
         free(opaque(malloc(100)));
     });
@@ -292,34 +322,41 @@ static void checkFork() {
     CHECK(waitpid(pid, &status, 0) == pid && status == 0);
   }
   stop = true;
-  for (auto &t : threads)
-    t.join();
+  threads.join();
 }
 
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   size_t maxAlign = 65536;
+  bool alignedAlloc = true;
+  bool forks = true;
   bool huge = true;
   for (int i = 2; i < argc; i++) {
     if (!strncmp(argv[i], "--max-align=", 12))
       maxAlign = strtoul(argv[i] + 12, nullptr, 10);
+    else if (!strcmp(argv[i], "--no-aligned-alloc"))
+      alignedAlloc = false;
+    else if (!strcmp(argv[i], "--no-fork"))
+      forks = false;
     else if (!strcmp(argv[i], "--no-huge"))
       huge = false;
     else
       CHECK(!"unknown option");
   }
   if (argc > 1) {
-    checkInterposed(argv[1]);
+    checkInterposed(argv[1], alignedAlloc);
     puts("interposed: ok");
   }
   checkBasics(huge);
   puts("basics: ok");
-  checkAlignment(maxAlign);
+  checkAlignment(maxAlign, alignedAlloc);
   puts("alignment: ok");
   checkOperators();
   puts("operators: ok");
   checkThreads();
   puts("threads: ok");
-  checkFork();
-  puts("fork: ok");
+  if (forks) {
+    checkFork();
+    puts("fork: ok");
+  }
 }
