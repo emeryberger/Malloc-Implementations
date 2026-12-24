@@ -1,6 +1,6 @@
 [submodule "allocators/jemalloc"]
 	path = allocators/jemalloc
-	url = https://github.com/facebook/jemalloc
+	url = https://github.com/jemalloc/jemalloc
 [submodule "allocators/mimalloc"]
 	path = allocators/mimalloc
 	url = https://github.com/microsoft/mimalloc
