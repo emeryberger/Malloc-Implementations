@@ -64,6 +64,7 @@ mesh)
   ;;
 TLSF)
   cmake_build TLSF/TLSF-2.4.6
+  ctest --test-dir "$out" --output-on-failure
   library=$out/libtlsf.$ext
   ;;
 dlmalloc)
