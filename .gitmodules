@@ -13,3 +13,9 @@
 [submodule "allocators/mesh"]
 	path = allocators/mesh
 	url = https://github.com/plasma-umass/mesh
+[submodule "allocators/CAMA/Heap-Layers"]
+	path = allocators/CAMA/Heap-Layers
+	url = https://github.com/emeryberger/Heap-Layers
+[submodule "allocators/snmalloc"]
+	path = allocators/snmalloc
+	url = https://github.com/microsoft/snmalloc
