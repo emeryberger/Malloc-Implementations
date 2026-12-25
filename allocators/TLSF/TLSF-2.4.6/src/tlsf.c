@@ -709,6 +709,23 @@ void *tlsf_calloc(size_t nelem, size_t elem_size)
 }
 
 /******************************************************************/
+void *tlsf_memalign(size_t align, size_t size)
+{
+/******************************************************************/
+    void *ret;
+
+    tlsf_activate();
+
+    TLSF_ACQUIRE_LOCK(&((tlsf_t *)mp)->lock);
+
+    ret = memalign_ex(align, size, mp);
+
+    TLSF_RELEASE_LOCK(&((tlsf_t *)mp)->lock);
+
+    return ret;
+}
+
+/******************************************************************/
 void *malloc_ex(size_t size, void *mem_pool)
 {
 /******************************************************************/
@@ -790,7 +807,7 @@ size_t get_object_size_ex (void * ptr, void * mem_pool)
     return 0;
   }
   b = (bhdr_t *) ((char *) ptr - BHDR_OVERHEAD);
-  return b->size & (size_t) ~1UL;
+  return b->size & BLOCK_SIZE;
 }
 
 size_t tlsf_get_object_size (void * ptr)
@@ -954,6 +971,41 @@ void *calloc_ex(size_t nelem, size_t elem_size, void *mem_pool)
     memset(ptr, 0, nelem * elem_size);
 
     return ptr;
+}
+
+
+/******************************************************************/
+/* align must be a power of two */
+void *memalign_ex(size_t align, size_t size, void *mem_pool)
+{
+/******************************************************************/
+    char *ptr, *aligned;
+    bhdr_t *b, *aligned_b;
+    size_t head;
+
+    if (align <= BLOCK_ALIGN)
+        return malloc_ex(size, mem_pool);
+    if (size > MAX_REQUEST || align > MAX_REQUEST)
+        return NULL;
+
+    size = (size < MIN_BLOCK_SIZE) ? MIN_BLOCK_SIZE : ROUNDUP_SIZE(size);
+    if (!(ptr = (char *) malloc_ex(size + align + sizeof(bhdr_t), mem_pool)))
+        return NULL;
+
+    aligned = ptr;
+    if ((size_t) ptr & (align - 1)) {
+        /* Split off the unaligned head as a block of its own, and free it */
+        aligned = (char *) (((size_t) ptr + sizeof(bhdr_t) + align - 1) & ~(align - 1));
+        head = aligned - ptr;
+        b = (bhdr_t *) (ptr - BHDR_OVERHEAD);
+        aligned_b = (bhdr_t *) (aligned - BHDR_OVERHEAD);
+        aligned_b->size = ((b->size & BLOCK_SIZE) - head) | USED_BLOCK | PREV_USED;
+        b->size = (head - BHDR_OVERHEAD) | (b->size & PREV_STATE);
+        free_ex(ptr, mem_pool);
+    }
+
+    /* Give back the unused tail; shrinking never moves the block */
+    return realloc_ex(aligned, size, mem_pool);
 }
 
 
