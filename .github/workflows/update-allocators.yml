@@ -1,0 +1,87 @@
+name: Update allocators
+
+# Every week, moves the submodules to the latest version of each allocator,
+# tests the result, and opens (or refreshes) a pull request with it.
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: update-allocators
+
+env:
+  BRANCH: ci/update-allocators
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.update.outputs.commit }}
+      changes: ${{ steps.update.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: update
+        run: |
+          changes=$(ci/update-submodules.sh)
+          if [ -z "$changes" ]; then
+            echo "Everything is up to date."
+            exit 0
+          fi
+          echo "$changes" | tee -a "$GITHUB_STEP_SUMMARY"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Update allocators to their latest versions'
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo 'changes<<END_OF_CHANGES'
+            echo "$changes"
+            echo END_OF_CHANGES
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Pull requests opened with the workflow's own token do not start other
+  # workflows, so test here and put the result in the pull request.
+  test:
+    needs: update
+    if: needs.update.outputs.commit
+    uses: ./.github/workflows/test-allocators.yml
+    with:
+      ref: ${{ needs.update.outputs.commit }}
+
+  pull-request:
+    needs: [update, test]
+    if: ${{ !cancelled() && needs.update.outputs.commit }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - run: |
+          if [ "$RESULT" = success ]; then
+            title='Update allocators to their latest versions'
+            status='All allocator tests passed'
+          else
+            title='Update allocators to their latest versions (tests failing)'
+            status='**Some allocator tests did not pass**'
+          fi
+          printf '%s\n\n%s: %s\n' "$CHANGES" "$status" "$RUN_URL" > body.md
+          number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body-file body.md
+          else
+            gh pr create --head "$BRANCH" --base "$BASE" --title "$title" --body-file body.md
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+          CHANGES: ${{ needs.update.outputs.changes }}
+          RESULT: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
