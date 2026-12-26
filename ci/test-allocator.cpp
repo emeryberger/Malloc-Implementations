@@ -2,12 +2,10 @@
 //
 //   test-allocator [library [options]]
 //
-//   --max-align=N   do not ask for alignments above N
 //   --no-aligned-alloc  do not use aligned_alloc
 //   --no-fork       do not fork while other threads are allocating
-//   --no-huge       do not check that absurdly large requests return NULL
 //
-// The options exist to work around known bugs; see ci/test.sh.
+// The options exist to work around known limitations; see ci/test.sh.
 //
 // With a library, first checks that the named library is really the one
 // serving malloc: a preloaded library that fails to take over malloc would
@@ -136,7 +134,7 @@ static void checkInterposed(const char *library, bool alignedAlloc) {
 #endif
 }
 
-static void checkBasics(bool huge) {
+static void checkBasics() {
   free(nullptr);
   free(opaque(malloc(0)));
 
@@ -159,8 +157,7 @@ static void checkBasics(bool huge) {
   // Impossible requests fail cleanly.
   volatile size_t half = SIZE_MAX / 2;
   CHECK(!opaque(calloc(half, 4)));
-  if (huge)
-    CHECK(!opaque(malloc(half)));
+  CHECK(!opaque(malloc(half)));
 
   unsigned char *p = opaque((unsigned char *)malloc(1));
   CHECK(p);
@@ -178,8 +175,8 @@ static void checkBasics(bool huge) {
   free(p);
 }
 
-static void checkAlignment(size_t maxAlign, bool alignedAlloc) {
-  for (size_t align = sizeof(void *); align <= maxAlign; align *= 2) {
+static void checkAlignment(bool alignedAlloc) {
+  for (size_t align = sizeof(void *); align <= 65536; align *= 2) {
     std::vector<void *> held;
     for (size_t size : {1, 24, 100, 4096, 10000, 200000}) {
       void *p = nullptr;
@@ -327,19 +324,13 @@ static void checkFork() {
 
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
-  size_t maxAlign = 65536;
   bool alignedAlloc = true;
   bool forks = true;
-  bool huge = true;
   for (int i = 2; i < argc; i++) {
-    if (!strncmp(argv[i], "--max-align=", 12))
-      maxAlign = strtoul(argv[i] + 12, nullptr, 10);
-    else if (!strcmp(argv[i], "--no-aligned-alloc"))
+    if (!strcmp(argv[i], "--no-aligned-alloc"))
       alignedAlloc = false;
     else if (!strcmp(argv[i], "--no-fork"))
       forks = false;
-    else if (!strcmp(argv[i], "--no-huge"))
-      huge = false;
     else
       CHECK(!"unknown option");
   }
@@ -347,9 +338,9 @@ int main(int argc, char **argv) {
     checkInterposed(argv[1], alignedAlloc);
     puts("interposed: ok");
   }
-  checkBasics(huge);
+  checkBasics();
   puts("basics: ok");
-  checkAlignment(maxAlign, alignedAlloc);
+  checkAlignment(alignedAlloc);
   puts("alignment: ok");
   checkOperators();
   puts("operators: ok");
