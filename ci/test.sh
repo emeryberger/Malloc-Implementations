@@ -25,7 +25,7 @@ cmake_build() { # source-directory [cmake options]
   cmake --build "$out" -j "$jobs"
 }
 
-options=() # passed to test-allocator, to work around known bugs
+options=() # passed to test-allocator, to work around known limitations
 linked=    # set if the library cannot be preloaded, and must be linked in
 
 case $name in
@@ -51,16 +51,10 @@ Hoard)
 DieHard)
   cmake_build DieHard
   library=$out/libdiehard.$ext
-  # Known bug: larger alignments are not honored.
-  options+=(--max-align=4096)
-  # Known bug: the Linux library does not define aligned_alloc.
-  [ $ext = dylib ] || options+=(--no-aligned-alloc)
   ;;
 mesh)
   cmake_build mesh
   library=$out/lib/libmesh.$ext
-  # Known bug: malloc(SIZE_MAX / 2) crashes instead of returning NULL.
-  options+=(--no-huge)
   ;;
 TLSF)
   cmake_build TLSF/TLSF-2.4.6
